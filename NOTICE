@@ -1,0 +1,37 @@
+Ling-AMD
+
+This package contains code from the following projects.
+
+1. Project Maya v1.1.83
+   https://github.com/mw00/project-maya (release v1.1.83)
+   Copyright (c) 2026 Peasant Smith and the Project Maya contributors
+   Copyright (c) 2026 Niko1221 and the Strata contributors
+   MIT License, see LICENSE.
+   Used: the maya-ling engine (src/ling) and the parts of the source tree it compiles (src/core, src/kernels,
+   src/hy4, src/ds4, src/mm3, src/platform, include/maya), as they were in v1.1.83, with the changes listed in
+   CHANGES.md (marked "(ling-amd)" in the source).
+
+2. MayaInk-AMD
+   https://github.com/FeliksMaks/MayaInk-AMD
+   MIT License.
+   Used: the matrix-core (WMMA) dense tile kernel in src/ling/ling_rdna_dense.cu and the expert tile kernel with the
+   i-quant decoders in src/ling/ling_rdna_moe.cu, adapted to this engine's data layouts.
+   The expert tiles (128 rows by 256 weight columns, skipping fragments past a tile's rows) follow a design from
+   CIRU AI's Inkling 2 Mini Halo Agent (https://github.com/ciru-ai/Inkling-2-Mini-CIRU-Halo-Agent-gfx1151,
+   Apache License 2.0), as MayaInk-AMD's NOTICE records; no code of that project is included.
+
+3. ggml and llama.cpp (vendored by Project Maya)
+   https://github.com/ggml-org/ggml, https://github.com/ggml-org/llama.cpp
+   Copyright (c) 2023-2026 The ggml authors; MIT License, see third_party/ggml/LICENSE and
+   third_party/llama.cpp/LICENSE.
+   Used: the parts of ggml that maya-ling links (third_party/llama.cpp/ggml, third_party/ggml/ggml-common.h).
+   generated/ggml-version.h is the header ggml's own build writes.
+
+Used for building and running, not included:
+- AMD ROCm SDK 7.14.1 Python packages (https://repo.amd.com/rocm/whl-multi-arch): compiler, HIP runtime, hipBLAS,
+  hipBLASLt.
+- llama.cpp's llama-tokenize, to turn a prompt into token ids.
+
+Model, not included:
+- Ling-3.2-air by inclusionAI.
+- GGUF files (Maya-L / Maya-M / Maya-S and the vision projector) from https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF
