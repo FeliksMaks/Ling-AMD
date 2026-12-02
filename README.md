@@ -9,21 +9,28 @@ connected over USB4, the model split across both.
 
 Ling-3.2-air Maya-L (IQ3_S, 59.2 GB) on the Radeon 8060S + RX 7900 XT (USB4). Greedy, one request, tok/s.
 
-| | Project Maya 1.1.83, built for Windows | 1.0.0 | **1.1.0** |
-|---|---|---|---|
-| Decode, MTP drafting on (default), short prompt | 51.7 | 64.2 | **65.1** |
-| Decode, drafting off, short prompt | 34.5 | 44.7 | **46.7** |
-| Decode at 16K context, drafting on | | 45.5 | **50.8** |
-| Decode at 16K context, drafting off | | 39.3 | **43.0** |
-| Prompt, 16,384 tokens | | 754 | **870-1,000** |
-| Prompt, 4,096 tokens | 460 | 821 | 765-845 (varies by run) |
-| Vision (image input) | runs, but the model does not see the image | works | works |
+| | Project Maya 1.1.83, built for Windows | 1.0.0 | 1.1.0 | **1.2.0** |
+|---|---|---|---|---|
+| Decode, MTP drafting on (default), short prompt | 51.7 | 64.2 | 65.1 | **65.4** |
+| Decode, drafting off, short prompt | 34.5 | 44.7 | 46.7 | **53.2** |
+| Decode at 16K context, drafting on | | 45.5 | 50.8 | **56.0** |
+| Decode at 16K context, drafting off | | 39.3 | 43.0 | **47.6** |
+| Prompt, 16,384 tokens | | 754 | 870-1,000 | **890-960** |
+| Prompt, 4,096 tokens | 460 | 821 | 765-845 | **850-860** |
+| Vision (image input) | runs, but the model does not see the image | works | works | works |
 
-The 16K "1.0.0" column was measured with the 1.0.0 MLA decode kernel and GPU hand-off; the 4K prompt is within the
-run-to-run spread of 1.0.0's number. Every speed change keeps the model's answers: the decode changes give the same
-tokens; the prompt kernels were checked with a relative gate (below), at the same agreement as the original path.
+The 16K "1.0.0" column was measured with the 1.0.0 MLA decode kernel and GPU hand-off. Up to 1.1.0 every decode change
+gives the same tokens; 1.2.0 stores some weights in another format, so its tokens differ slightly, and it passes the
+relative gate (below) at the same agreement as the original weights (185/192 against 184/192). The prompt kernels
+were checked with the same gate.
 
-1.1.0 (details in CHANGES.md):
+1.2.0 (details in CHANGES.md):
+
+- **Decode +10-14%.** The linear-attention layers' projections were stored at Q8_0 and were the largest read of every
+  token (~68 MB a layer, against ~21 MB for the 8 routed experts). They are requantised to Q6_K as the model loads.
+  `LING_DENSE_REQ=none` keeps Q8_0 (the 1.1.0 tokens); `q5_k` (+18%) and `iq4_nl` (+24%) trade a little more quality.
+
+1.1.0:
 
 - **Long-context decode +9-12%.** The MLA decode attention runs on the matrix cores. The kernel it replaced was
   limited by on-chip (LDS) traffic, so its time grew ~6x from 512 to 16K tokens: 0.61 -> 0.34 ms a call at 16K.
@@ -110,6 +117,7 @@ PPM the Windows build reads). `--think` in `make_ids.py` turns the model's think
 | `LING_FUSE_SUM=0` | 1 | The expert sum and the next norm as two launches. |
 | `LING_PROF=1` / `2` | off | A per-part profile of the prompt (timing only: a sync per part). |
 | `LING_DPROF=1` / `2` / `3` | off | Decode profile: per GPU, per part, per kernel (timing only). |
+| `LING_DENSE_REQ=none` / `q5_k` / `iq4_nl` | q6_k | The linear-attention projections' format: Q8_0 as in the file, or smaller. |
 | `LING_MLA_DEC_WMMA=0` / `1` | 2 | MLA decode: 0 the scalar kernel of 1.0.0, 1 an older matrix-core kernel, 2 the new one. |
 | `LING_XFER_ZC=0` | 1 | The GPU hand-off by two DMA copies (1.0.0) instead of copy kernels. |
 | `LING_MLA_FLASH=0` | 1 | MLA prompt attention by batched GEMMs instead of the fused matrix-core kernel. |

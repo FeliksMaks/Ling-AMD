@@ -2,6 +2,18 @@
 
 All changes are marked `(ling-amd)` in the source.
 
+## 1.2.0
+
+- `src/ling/ling_model.cu`, `load_layer_weights`: the linear-attention (KDA) layers' projections (q, k, v, output, and
+  the two gate inputs: ~68 MB a layer in the GGUF's Q8_0, more than the 8 routed experts a token read) are requantised
+  to Q6_K as the model loads (dequantised from Q8_0, then ggml's quantiser, rows over CPU threads; +15-30 s of load).
+  Decode +10-14% without drafting (512: 46.7 -> 53.2, 4K 45.4 -> 51.6, 16K 43.1 -> 47.6 tok/s) and +10% with drafting at
+  16K (50.8 -> 56.0); drafting at short prompts unchanged (65.4). The tokens change (another rounding); the relative
+  gate (README) gives 185/192 against the original path's own 184/192, median log-probability gap 0.015.
+  `LING_DENSE_REQ=none`: Q8_0 as in the file; `=q5_k` (+18%, gate 182/192) or `=iq4_nl` (+24%, 180/192) trade more.
+- Opt-in, not kept as defaults: `LING_KV=q8` (the `--kv q8` cache from the environment; no decode gain),
+  `LING_MOE_PRUNE=t` (experts under t x the top weight dropped; +0-5%).
+
 ## 1.1.0
 
 Speed (Maya-L, Radeon 8060S + RX 7900 XT over USB4, greedy; every decode change gives the same token ids in

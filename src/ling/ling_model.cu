@@ -24,6 +24,7 @@ bool moe_set(int tg, int td, const uint8_t* wbase, size_t stride, const size_t* 
 #include "maya/kernels/glmd_batch.hpp"
 #include "maya/kernels/glmd_dec.hpp"
 #include "maya/artifact/gguf_reader.hpp"
+#include "ggml.h"
 
 #include <algorithm>
 #include <chrono>
@@ -367,8 +368,60 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         } else {
             if (!iq::mv_supported((int) t.type))
                 throw std::runtime_error("GGUF: " + t.name + ": type " + std::string(t.type_name()) + " not supported");
-            m.p = dev_copy(t);
-            m.type = (int) t.type;
+            // (ling-amd) LING_DENSE_REQ=q6_k|q5_k|q4_k|iq4_nl: the KDA layers' Q8_0 projections requantised as they load
+            // (fewer bytes a token on the decode path; a quality trade-off - gate it). Off by default.
+            // (default q6_k: gated 185/192 against Q8_0's own 184/192, +12% decode; =none: Q8_0 as in the file)
+            static const int req = [] {
+                const char* e = std::getenv("LING_DENSE_REQ");
+                const std::string v = e != nullptr ? e : "q6_k";
+                return v == "q6_k" ? 14 : v == "q5_k" ? 13 : v == "q4_k" ? 12 : v == "iq4_nl" ? 20 : 0;
+            }();
+            // (only the KDA projections: requantising every Q8_0 matrix - MLA, shared experts - gave NaN routing in
+            //  the prompt; some of those are read as raw Q8_0 elsewhere)
+            const bool kda_proj = l.kda && (t.name.find("attn_q.") != std::string::npos ||
+                                            t.name.find("attn_k.") != std::string::npos ||
+                                            t.name.find("attn_v.") != std::string::npos ||
+                                            t.name.find("attn_output.") != std::string::npos ||
+                                            t.name.find("ssm_f_a.") != std::string::npos ||
+                                            t.name.find("ssm_g_a.") != std::string::npos);
+            if (req != 0 && kda_proj && (int) t.type == 8 && k % 256 == 0 && iq::mv_supported(req)) {
+                const uint8_t* src = (const uint8_t*) gf.tensor_data(t);
+                const size_t nb = (size_t) k / 32;
+                std::vector<float> f((size_t) k);
+                const size_t rb = ggml_row_size((ggml_type) req, k);
+                std::vector<uint8_t> q((size_t) n * rb);
+                (void) f;
+                const int nthr = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+                std::vector<std::thread> th;
+                for (int ti = 0; ti < nthr; ++ti)
+                    th.emplace_back([&, ti] {
+                        std::vector<float> fr((size_t) k);
+                        for (int r = ti; r < n; r += nthr) {
+                            const uint8_t* row = src + (size_t) r * nb * 34;
+                            for (size_t bi = 0; bi < nb; ++bi) {
+                                ggml_fp16_t h;
+                                std::memcpy(&h, row + bi * 34, 2);
+                                const float d = ggml_fp16_to_fp32(h);
+                                const int8_t* qs = (const int8_t*) (row + bi * 34 + 2);
+                                for (int z = 0; z < 32; ++z) fr[bi * 32 + z] = d * (float) qs[z];
+                            }
+                            ggml_quantize_chunk((ggml_type) req, fr.data(), q.data() + (size_t) r * rb, 0, 1, k, nullptr);
+                        }
+                    });
+                for (auto& t2 : th) t2.join();
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "ling load: LING_DENSE_REQ - KDA projections Q8_0 -> type %d (%.2f -> %.2f bytes a value)\n",
+                                 req, 34.0 / 32.0, (double) rb / k);
+                void* p = dev_alloc(g, q.size());
+                CK(cudaMemcpyAsync(p, q.data(), q.size(), cudaMemcpyHostToDevice, g.s));
+                CK(cudaStreamSynchronize(g.s));
+                m.p = (const uint8_t*) p;
+                m.type = req;
+            } else {
+                m.p = dev_copy(t);
+                m.type = (int) t.type;
+            }
         }
         m.k = k;
         m.n = n;
@@ -485,6 +538,10 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
+    if (const char* kv = std::getenv("LING_KV")) {   // (ling-amd) LING_KV=q8 / f16: the --kv flag from the environment
+        if (std::strcmp(kv, "q8") == 0 || std::strcmp(kv, "int8") == 0) o_.kv_q8 = true;
+        else if (std::strcmp(kv, "f16") == 0 || std::strcmp(kv, "fp16") == 0) o_.kv_q8 = false;
+    }
     if (o_.repeatable) {
         o_.lane_parity = true;
         o_.use_graph = false;
@@ -2161,6 +2218,24 @@ __global__ void __launch_bounds__(256) xfer_copy_f4_kernel(const float4* __restr
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += gridDim.x * 256) dst[i] = src[i];
 }
 
+// (ling-amd) LING_MOE_PRUNE: an expert below t x the top weight takes the top expert's id and weight 0 - it adds
+// nothing (as if dropped, no renormalisation), and its weights are the top expert's, read again from cache
+__global__ void route_prune_kernel(int* __restrict__ ids, float* __restrict__ w, int nu, float t) {
+    const int i = threadIdx.x;
+    float wi = i < nu ? w[i] : -1.0f, wm = wi;
+    int im = i;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ow = __shfl_xor(wm, o, 32);
+        const int oi = __shfl_xor(im, o, 32);
+        if (ow > wm || (ow == wm && oi < im)) wm = ow, im = oi;
+    }
+    const int top = __shfl(i < nu ? ids[i] : 0, im, 32);
+    if (i < nu && i != im && wi < t * wm) {
+        ids[i] = top;
+        w[i] = 0.0f;
+    }
+}
+
 void Model::transfer_bytes(int g_from, int g_to, const void* p_src, void* p_dst, size_t bytes) {
     if (bytes == 0) return;
     Gpu& src = gpus_[(size_t) g_from];
@@ -2424,6 +2499,10 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
                       gp.d_w, s, gp.d_route_err);
     dk_mark(s, 5);
+    {   // (ling-amd) LING_MOE_PRUNE=t (off by default): drop the experts whose weight is below t x the top weight
+        static const float prune = std::getenv("LING_MOE_PRUNE") ? (float) std::atof(std::getenv("LING_MOE_PRUNE")) : 0.0f;
+        if (prune > 0.0f && !seam) route_prune_kernel<<<1, 32, 0, s>>>(gp.d_ids, gp.d_w, NU, prune);
+    }
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
 
     iq::Args a;
