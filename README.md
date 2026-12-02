@@ -9,17 +9,37 @@ connected over USB4, the model split across both.
 
 Ling-3.2-air Maya-L (IQ3_S, 59.2 GB) on the Radeon 8060S + RX 7900 XT (USB4). Greedy, one request, tok/s.
 
-| | Project Maya 1.1.83, built for Windows | This package |
-|---|---|---|
-| Decode, MTP drafting on (default) | 51.7 | **64.2** |
-| Decode, drafting off | 34.5 | **44.7** |
-| Prompt, 4,096 tokens | 460 | **821** |
-| Vision (image input) | runs, but the model does not see the image | **works** |
+| | Project Maya 1.1.83, built for Windows | 1.0.0 | **1.1.0** |
+|---|---|---|---|
+| Decode, MTP drafting on (default), short prompt | 51.7 | 64.2 | **65.1** |
+| Decode, drafting off, short prompt | 34.5 | 44.7 | **46.7** |
+| Decode at 16K context, drafting on | | 45.5 | **50.8** |
+| Decode at 16K context, drafting off | | 39.3 | **43.0** |
+| Prompt, 16,384 tokens | | 754 | **870-1,000** |
+| Prompt, 4,096 tokens | 460 | 821 | 765-845 (varies by run) |
+| Vision (image input) | runs, but the model does not see the image | works | works |
 
-Every speed change keeps the model's answers: the decode changes give the same tokens; the prompt kernels were
-checked with a relative gate (below), at the same agreement as the original path.
+The 16K "1.0.0" column was measured with the 1.0.0 MLA decode kernel and GPU hand-off; the 4K prompt is within the
+run-to-run spread of 1.0.0's number. Every speed change keeps the model's answers: the decode changes give the same
+tokens; the prompt kernels were checked with a relative gate (below), at the same agreement as the original path.
 
-What changed (details in CHANGES.md):
+1.1.0 (details in CHANGES.md):
+
+- **Long-context decode +9-12%.** The MLA decode attention runs on the matrix cores. The kernel it replaced was
+  limited by on-chip (LDS) traffic, so its time grew ~6x from 512 to 16K tokens: 0.61 -> 0.34 ms a call at 16K.
+- **Decode +2-3% everywhere.** The hidden state goes from one GPU to the other by two small copy kernels through
+  pinned host memory instead of two DMA copies (there is no peer access over USB4); the DMA submissions cost ~0.9 ms
+  a token.
+- **Prompt at 16K +15-30%.** The MLA prompt attention as one matrix-core kernel, Project Maya 1.1.84's kept K/V tiles,
+  and a warp-per-head linear-attention recurrence.
+- **Placement by capacity.** The smaller GPU takes as many routing layers as fit its free memory less a reserve;
+  Maya-M now gets 15 layers on the 7900 XT instead of 11.
+
+Maya-M (IQ2_S, 46 GB) on the same pair with 1.1.0: decode 52.8 tok/s (drafting off) and 62.1 (on) at 512 tokens,
+48.3 / 41.5 at 16K; prompt 980 tok/s at 16K. Faster than Maya-L without drafting (its smaller layers put 15 of them on
+the faster card), not with it; at long context drafting slows Maya-M down, so turn it off there. Single runs.
+
+1.0.0:
 
 - **Decode +24-29%.** Each layer's shared expert ran on a second GPU stream and was joined back with an event. Inside
   the per-token GPU graph on Windows (HIP), that join cost about 6 ms a token. It now runs on the main stream, in the
@@ -90,6 +110,13 @@ PPM the Windows build reads). `--think` in `make_ids.py` turns the model's think
 | `LING_FUSE_SUM=0` | 1 | The expert sum and the next norm as two launches. |
 | `LING_PROF=1` / `2` | off | A per-part profile of the prompt (timing only: a sync per part). |
 | `LING_DPROF=1` / `2` / `3` | off | Decode profile: per GPU, per part, per kernel (timing only). |
+| `LING_MLA_DEC_WMMA=0` / `1` | 2 | MLA decode: 0 the scalar kernel of 1.0.0, 1 an older matrix-core kernel, 2 the new one. |
+| `LING_XFER_ZC=0` | 1 | The GPU hand-off by two DMA copies (1.0.0) instead of copy kernels. |
+| `LING_MLA_FLASH=0` | 1 | MLA prompt attention by batched GEMMs instead of the fused matrix-core kernel. |
+| `LING_KDA_WARP=0` | 1 | The prompt's linear-attention recurrence with the split kernel. |
+| `LING_ROUTER_BF16=0` | 1 | The decode reads the F32 routers instead of a BF16 copy. |
+| `LING_SPLIT_CAP=0` | 1 | The layer split by free-memory ratio (1.0.0) instead of by capacity. |
+| `LING_SPLIT_RESERVE_GIB=x` | 4.4 | Memory kept free on the smaller GPU by the capacity split; raise it for long contexts. |
 | `MAYA_GLMD_MLA_DEC=0` | auto | The older MLA decode kernels. |
 
 ## How the changes were checked
@@ -104,7 +131,7 @@ PPM the Windows build reads). `--think` in `make_ids.py` turns the model's think
 ## Limits
 
 - Tested on one machine: Radeon 8060S + RX 7900 XT over USB4, Windows 11, ROCm SDK 7.14.1. The RX 7900 XT on USB4
-  has a higher per-kernel cost than it would in a PCIe slot; the split between the GPUs is host-staged (no peer
+  has a higher per-kernel cost than it would in a PCIe slot; the hand-off between the GPUs goes through host memory (no peer
   access).
 - The model's context limit is 262,144 tokens; it was run up to about 40K here. Its KV cache is small (about 8 KB a
   token: only 7 of 42 layers keep one), so memory is not the limit; prompt time is.

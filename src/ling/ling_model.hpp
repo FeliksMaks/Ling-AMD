@@ -79,7 +79,7 @@ struct Config {
 
 struct Options {
     int ctx = 8192;
-    int prefill_chunk = 2048;        // 1: token-by-token prefill; >1: attention/tile chunk size
+    int prefill_chunk = 8192;        // 1: token-by-token prefill; >1: the largest chunk (ling-amd: 8192, by prompt length - pf_chunk_for)
     int prefill_block = 0;           // <= 0: derive from GPU VRAM pool & expert count; > 0: explicit macro-block cap
     bool ep_prefill = false;         // opt-in multi-GPU EP prefill relay
     double expert_vram_gib = -1.0;   // < 0: free VRAM minus headroom per GPU
@@ -240,6 +240,7 @@ public:
         if (kda_prof_[2] > 0)
             std::fprintf(stderr, "ling prof kda: projections %.3f s conv %.3f s recurrence %.3f s output %.3f s\n",
                          kda_prof_[0], kda_prof_[1], kda_prof_[2], kda_prof_[3]);
+        if (mla_attn_prof_ > 0) std::fprintf(stderr, "ling prof mla: attention kernel %.3f s\n", mla_attn_prof_);
         if (moe_prof_[0] > 0)
             std::fprintf(stderr, "ling prof moe routed: gate/up %.3f s down %.3f s combine %.3f s\n", moe_prof_[0],
                          moe_prof_[1], moe_prof_[2]);
@@ -289,6 +290,8 @@ public:
         }
     }
     int kda_split() const;
+    int pf_chunk_for(int n) const;
+    double mla_attn_prof_ = 0;   // (LING_PROF=2: the MLA prompt attention kernel alone)
     double kda_prof_[4] = {};
     double moe_prof_[3] = {};   // (routed gate/up, routed down, combine)   // (projections, conv, recurrence, output)
     double prof_acc_[8][4] = {};
@@ -307,6 +310,8 @@ private:
     struct Layer {
         int dev_idx = 0;
         bool kda = false;
+        int kvr_slot = -1;      // this layer's place in its GPU's kept K/V tiles (prompt only; -1 = none)
+        int kvr_filled = 0;     // kept tiles written so far in this prompt
         const float* attn_norm = nullptr;
         const float* ffn_norm = nullptr;
         // KDA
@@ -328,6 +333,7 @@ private:
         // MoE
         const void* router_w = nullptr;
         int router_type = 0;
+        const uint16_t* router_w16 = nullptr;   // (ling-amd, LING_ROUTER_BF16=1) a BF16 copy the decode reads
         const float* rb_dev = nullptr;
         int etg = 0, etu = 0, etd = 0;
         // gate and up experts of different types: the kernels' two passes (Args / SetArgs::tu), never the CPU lane
@@ -444,6 +450,9 @@ private:
         uint16_t *pf_x16 = nullptr, *pf_w16 = nullptr;
         float *pf_tmp = nullptr;
         size_t pf_tmp_bytes = 0;
+        uint8_t* kvr_buf = nullptr;   // a long prompt's kept expanded MLA K/V tiles (ling_kv_reuse.hpp)
+        size_t kvr_bytes = 0;
+        int kvr_tiles = 0;            // tiles kept a layer
         int *pf_ids = nullptr, *pf_bounds = nullptr, *pf_tok = nullptr, *pf_row_of = nullptr;
         int *pf_pmap[2] = {nullptr, nullptr};
         float *pf_w = nullptr;
@@ -546,6 +555,8 @@ private:
     std::string last_kernel_;
 
     void* dev_alloc(Gpu& g, size_t bytes);
+    void kv_reuse_begin(int pos0, int n);   // a prompt's kept K/V tiles: sized from free VRAM (or none)
+    void kv_reuse_release();
     void* host_alloc(Gpu& g, size_t bytes);
     void set_dev(int dev);
     void check_token_id(int tok, const char* where) const;

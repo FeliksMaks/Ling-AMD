@@ -462,6 +462,83 @@ __global__ void __launch_bounds__(256) kda_rec_split_kernel(const float* __restr
     for (int ii = 0; ii < IPT; ++ii) Sh[(gi * IPT + ii) * HD + j] = reg[ii];
 }
 
+// (ling-amd) kda_rec_split's recurrence with no block barriers: a warp owns 8 value columns of a head, lane l the key
+// dims 4 l .. 4 l + 3 of them (32 state values in registers); the key-dim sums are warp shuffles, the warps independent.
+// The same per-token arithmetic (decay, A = k.S, delta = b (v - A), S += k delta, o = q.S); the sums run in another order.
+// LING_KDA_WARP=0: kda_rec_split_kernel.
+__global__ void __launch_bounds__(128) kda_rec_warp_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                                                           float* v, const float* __restrict__ dec,
+                                                           const float* __restrict__ beta_raw,
+                                                           float* __restrict__ state, int n_head, int T) {
+    constexpr int HD = 128, KJ = 8;
+    const int h = blockIdx.x, lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int j0 = (blockIdx.y * 4 + wv) * KJ;
+    const int DI = n_head * HD;
+    float* Sh = state + (size_t) h * HD * HD;
+    float s[4][KJ];
+#pragma unroll
+    for (int ii = 0; ii < 4; ++ii)
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) s[ii][c] = Sh[(4 * lane + ii) * HD + j0 + c];
+    float4 nq = make_float4(0.f, 0.f, 0.f, 0.f), nk = nq, nd = nq;
+    if (T > 0) {
+        nq = *(const float4*) (qn + (size_t) h * HD + 4 * lane);
+        nk = *(const float4*) (kn + (size_t) h * HD + 4 * lane);
+        nd = *(const float4*) (dec + (size_t) h * HD + 4 * lane);
+    }
+    for (int tok = 0; tok < T; ++tok) {
+        const size_t base = (size_t) tok * DI + (size_t) h * HD;
+        const float4 q4 = nq, k4 = nk, d4 = nd;
+        if (tok + 1 < T) {   // (the next token's vectors in flight under this one's sums)
+            nq = *(const float4*) (qn + base + DI + 4 * lane);
+            nk = *(const float4*) (kn + base + DI + 4 * lane);
+            nd = *(const float4*) (dec + base + DI + 4 * lane);
+        }
+        const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
+        const float qv[4] = {q4.x, q4.y, q4.z, q4.w}, kv[4] = {k4.x, k4.y, k4.z, k4.w}, dv[4] = {d4.x, d4.y, d4.z, d4.w};
+        float vj[KJ];
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) vj[c] = v[base + j0 + c];
+        float a[KJ];
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii) {
+                s[ii][c] *= dv[ii];
+                acc += s[ii][c] * kv[ii];
+            }
+            a[c] = acc;
+        }
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) a[c] = warp_sum(a[c]);
+        float o[KJ];
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) {
+            const float dl = b * (vj[c] - a[c]);
+            float acc = 0.0f;
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii) {
+                s[ii][c] += kv[ii] * dl;
+                acc += s[ii][c] * qv[ii];
+            }
+            o[c] = acc;
+        }
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) o[c] = warp_sum(o[c]);
+        if (lane < KJ) {   // (every lane read v[base + j0 ..] above, before this write: the warp is in lockstep)
+            float oc = o[0];
+#pragma unroll
+            for (int c = 1; c < KJ; ++c) oc = lane == c ? o[c] : oc;
+            v[base + j0 + lane] = oc;
+        }
+    }
+#pragma unroll
+    for (int ii = 0; ii < 4; ++ii)
+#pragma unroll
+        for (int c = 0; c < KJ; ++c) Sh[(4 * lane + ii) * HD + j0 + c] = s[ii][c];
+}
+
 __global__ void __launch_bounds__(128) kda_out_kernel(const float* __restrict__ o_raw, const float* __restrict__ g2_raw,
                                                       const float* __restrict__ norm_w, float eps, int n_head,
                                                       __half* __restrict__ out) {
@@ -2302,7 +2379,10 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
     if (T <= 0) return;
     kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                          n_head);
-    if (kv_split == 8)
+    static const bool warp_rec = !(std::getenv("LING_KDA_WARP") && !std::atoi(std::getenv("LING_KDA_WARP")));
+    if (warp_rec)
+        kda_rec_warp_kernel<<<dim3((unsigned) n_head, 4), 128, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+    else if (kv_split == 8)
         kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
     else
         kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);

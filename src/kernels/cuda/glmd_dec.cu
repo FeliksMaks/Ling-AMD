@@ -16,6 +16,15 @@
 #include <cstdlib>
 #include <cstring>
 
+namespace ling_rdna {
+bool mla_dec_wmma(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
+                  const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head, int kv_lora,
+                  int qk_rope, float scale, int s_max, float* part, cudaStream_t s);
+bool mla_dec_wmma3(const float* q_abs, const float* q, int q_stride, int q_pe_off, const void* lat, int lat_q8,
+                   const unsigned short* k_pe, const int* cells, int n_sel, const int* n_sel_dev, int n_head,
+                   int kv_lora, int qk_rope, float scale, float* part, float* ctx, cudaStream_t s);
+}
+
 namespace glmd {
 namespace {
 
@@ -28,7 +37,7 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kStride = kK + 4;              // halves a staged cell: 1,160 B, 8-byte rows, the lanes' reads conflict-free
 constexpr int kRec8 = kLora + kLora / 16;    // Maya's INT8 latent record: 512 codes + 16 FP16 scales (544 B)
 constexpr int kPart = kLora + 2;             // a partial: O, m, l
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 256;   // (ling-amd: 64 before; long contexts need short splits on a 40-CU iGPU)
 
 bool launch_ok(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -224,9 +233,10 @@ __global__ void __launch_bounds__(kThreads) mla_dec_combine_kernel(const float* 
     const int h = blockIdx.x, tid = threadIdx.x;
     const int S = n_splits(n_live(n_sel, n_sel_dev), s_max);
     if (tid < 32) {
-        float mb[2], lb[2], M = -INFINITY;
+        constexpr int KB = kMaxSplits / 32;
+        float mb[KB], lb[KB], M = -INFINITY;
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < KB; ++k) {
             const int b = tid + 32 * k;
             const float* pb = part + ((size_t) b * n_head + h) * kPart;
             mb[k] = b < S ? pb[kLora] : -INFINITY;
@@ -236,7 +246,7 @@ __global__ void __launch_bounds__(kThreads) mla_dec_combine_kernel(const float* 
         M = warp_max(M);
         float L = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < KB; ++k) {
             const float w = mb[k] == -INFINITY ? 0.0f : expf(mb[k] - M);
             s_w[tid + 32 * k] = w;
             L += w * lb[k];
@@ -332,7 +342,10 @@ int mla_dec_splits(int n_head) {
     const DevCfg& c = dev_cfg();
     if (c.hpw <= 0) return 0;
     const int groups = std::max(1, n_head / (kWarps * c.hpw));
-    return std::max(1, std::min(kMaxSplits, c.per_sm * std::max(1, c.sms) / groups));
+    // (ling-amd) LING_MLA_SPLIT_MULT=k: k times the splits (an occupancy-sized grid is ~20 blocks on a Radeon 8060S, each
+    // walking a long run of cells one tile at a time - latency-bound at long contexts)
+    static const int mult = std::getenv("LING_MLA_SPLIT_MULT") ? std::max(1, std::atoi(std::getenv("LING_MLA_SPLIT_MULT"))) : 1;
+    return std::max(1, std::min(kMaxSplits, mult * c.per_sm * std::max(1, c.sms) / groups));
 }
 
 size_t mla_dec_part_bytes(int n_head) { return (size_t) kMaxSplits * n_head * kPart * sizeof(float); }
@@ -345,8 +358,29 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
         ((uintptr_t) q_abs & 15u) || ((uintptr_t) q & 15u))
         return false;
     cudaStream_t s = (cudaStream_t) stream;
+    if (::ling_rdna::mla_dec_wmma3(q_abs, q, q_stride, q_pe_off, lat, lat_q8, k_pe, cells, n_sel, n_sel_dev, n_head,
+                                   kv_lora, qk_rope, scale, part, ctx, s))
+        return launch_ok("mla_dec_wmma3");
+    {   // (ling-amd) LING_MLA_DEC_WMMA=1: the matrix-core kernel (ling_rdna_mla.cu), its own split count
+        static const int sw = std::getenv("LING_MLA_DEC_WMMA_SPLITS") ? std::atoi(std::getenv("LING_MLA_DEC_WMMA_SPLITS")) : 128;
+        const int s_w = std::max(1, std::min(kMaxSplits, sw));
+        if (::ling_rdna::mla_dec_wmma(q_abs, q, q_stride, q_pe_off, lat, lat_q8, k_pe, cells, n_sel, n_sel_dev, n_head,
+                                    kv_lora, qk_rope, scale, s_w, part, s)) {
+            mla_dec_combine_kernel<<<n_head, kThreads, 0, s>>>(part, n_sel, n_sel_dev, n_head, s_w, ctx);
+            return launch_ok("mla_dec_wmma");
+        }
+    }
     const DevCfg& c = dev_cfg();
     const int s_max = mla_dec_splits(n_head);
+    static const bool ev_on = std::getenv("LING_MLA_EV") && std::atoi(std::getenv("LING_MLA_EV"));
+    int ev_dev = 0;
+    cudaEvent_t ev[3];
+    if (ev_on) {
+        cudaGetDevice(&ev_dev);
+        ev_dev &= 7;
+        for (auto& x : ev) cudaEventCreate(&x);
+        cudaEventRecord(ev[0], s);
+    }
     if (n_sel > 0) {
         const dim3 grid(s_max, n_head / (kWarps * c.hpw));
         const size_t sm = smem_bytes(c.hpw);
@@ -367,7 +401,23 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
                                                                 n_sel_dev, n_head, scale, s_max, part);
         }
     }
+    if (ev_on) cudaEventRecord(ev[1], s);
     mla_dec_combine_kernel<<<n_head, kThreads, 0, s>>>(part, n_sel, n_sel_dev, n_head, s_max, ctx);
+    if (ev_on) {
+        cudaEventRecord(ev[2], s);
+        cudaEventSynchronize(ev[2]);
+        float a = 0, b = 0;
+        cudaEventElapsedTime(&a, ev[0], ev[1]);
+        cudaEventElapsedTime(&b, ev[1], ev[2]);
+        static double sa[8], sb[8];
+        static long sn[8];
+        sa[ev_dev] += a;
+        sb[ev_dev] += b;
+        if (++sn[ev_dev] % 32 == 0)
+            std::fprintf(stderr, "mla ev dev %d: main %.3f combine %.3f ms (n_sel %d, s_max %d, hpw %d)\n", ev_dev,
+                         sa[ev_dev] / sn[ev_dev], sb[ev_dev] / sn[ev_dev], n_sel, s_max, c.hpw);
+        for (auto& x : ev) cudaEventDestroy(x);
+    }
     return launch_ok("mla_dec");
 }
 

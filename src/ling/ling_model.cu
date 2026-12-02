@@ -4,6 +4,9 @@
 #if defined(MAYA_USE_HIP)
 namespace ling_rdna {
 bool dense_f16(const uint16_t* W, int N, int K, const uint16_t* x16, int T, float* y, int ldy, cudaStream_t s);
+bool mla_flash_tile(const uint16_t* kn, const uint16_t* kpe, const uint16_t* v, const uint16_t* qn, const uint16_t* qpe,
+                    int H, int T, int pos0, int k0, int BK, int qk_nope, int qk_rope, int v_head, float scale, float* m,
+                    float* l, float* o, cudaStream_t s);
 bool moe_set(int tg, int td, const uint8_t* wbase, size_t stride, const size_t* tr, const int* d_bounds, int n_slots,
              int E, int F, float limit, const float* xf, const int* idx, uint16_t* h16, float* y, cudaStream_t s, bool do_gu);
 }
@@ -11,6 +14,7 @@ bool moe_set(int tg, int td, const uint8_t* wbase, size_t stride, const size_t* 
 
 #include "ling_dense.hpp"
 #include "ling_kernels.cuh"
+#include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
 #include "ling_sys.hpp"
@@ -450,6 +454,24 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             l.router_w = dev_copy(tr);
             l.router_type = (int) tr.type;
         }
+        // (ling-amd) LING_ROUTER_BF16 (default on, =0 off): the decode reads a BF16 copy of an F32 router (half its 5 MB a layer); the
+        // prompt keeps F32. Rounds the router logits' weights - gated.
+        static const bool r16 = !(std::getenv("LING_ROUTER_BF16") && !std::atoi(std::getenv("LING_ROUTER_BF16")));   // (gated: on; =0 off)
+        if (r16 && l.router_type == 0) {
+            const size_t ne = (size_t) E * (size_t) c.n_expert;
+            std::vector<float> rf(ne);
+            CK(cudaMemcpy(rf.data(), l.router_w, ne * sizeof(float), cudaMemcpyDeviceToHost));
+            std::vector<uint16_t> rb(ne);
+            for (size_t i = 0; i < ne; ++i) {
+                uint32_t u;
+                std::memcpy(&u, &rf[i], 4);
+                u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even
+                rb[i] = (uint16_t) (u >> 16);
+            }
+            void* rp = dev_alloc(g, ne * sizeof(uint16_t));
+            CK(cudaMemcpy(rp, rb.data(), ne * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            l.router_w16 = (const uint16_t*) rp;
+        }
         const maya::TensorInfo& tb = at(b + "exp_probs_b.bias");
         expect_shape(tb, {c.n_expert});
         l.rb_dev = dev_float(tb);
@@ -666,6 +688,52 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
                                                                               : (double) (gi + 1) / ngpu));
                 cnt[(size_t) gi] = std::max(0, a1 - acc);
                 acc += cnt[(size_t) gi];
+            }
+            // (ling-amd) by capacity: every GPU but the one with the most free VRAM takes as many layers as fit in its
+            // free VRAM less a reserve (KV, prompt buffers), at the model's mean layer size (all the GGUF parts' bytes over
+            // its layers); the big GPU the rest. Smaller quants put more layers on the fast card (Maya-M: 15 not 11 on a
+            // 20 GB 7900 XT, +3% decode). LING_SPLIT_RESERVE_GIB (default 4.4); LING_SPLIT_CAP=0 the free-VRAM ratio.
+            const char* cap_ev = std::getenv("LING_SPLIT_CAP");
+            if (ngpu > 1 && !(cap_ev && !std::atoi(cap_ev))) {
+                namespace fs = std::filesystem;
+                double bytes = 0.0;
+                std::error_code ec;
+                const fs::path gp0(gguf_path_);
+                const std::string fn = gp0.filename().string();
+                std::smatch mm;
+                static const std::regex split_re(R"((.*)-(\d{5})-of-(\d{5})\.gguf$)");
+                if (std::regex_match(fn, mm, split_re)) {
+                    const int nparts = std::atoi(mm[3].str().c_str());
+                    for (int pi = 1; pi <= nparts; ++pi) {
+                        char nb[16];
+                        std::snprintf(nb, sizeof nb, "%05d", pi);
+                        const auto sz = fs::file_size(gp0.parent_path() / (mm[1].str() + "-" + nb + "-of-" + mm[3].str() + ".gguf"), ec);
+                        if (!ec) bytes += (double) sz;
+                    }
+                } else {
+                    const auto sz = fs::file_size(gp0, ec);
+                    if (!ec) bytes = (double) sz;
+                }
+                const double lb = c.n_layers > 0 ? bytes / c.n_layers : 0.0;
+                const char* rv = std::getenv("LING_SPLIT_RESERVE_GIB");
+                const double reserve = (rv && *rv ? std::atof(rv) : 4.4) * (double) (1ULL << 30);
+                int big = 0;
+                for (int gi = 1; gi < ngpu; ++gi)
+                    if (gp_free[(size_t) gi] > gp_free[(size_t) big]) big = gi;
+                if (lb > 0.0) {
+                    int rest = n_moe;
+                    std::vector<int> cap((size_t) ngpu, 0);
+                    for (int gi = 0; gi < ngpu; ++gi) {
+                        if (gi == big) continue;
+                        cap[(size_t) gi] = std::max(0, (int) std::floor((gp_free[(size_t) gi] - reserve) / lb));
+                        cap[(size_t) gi] = std::min(cap[(size_t) gi], rest);
+                        rest -= cap[(size_t) gi];
+                    }
+                    cap[(size_t) big] = rest;
+                    cnt = cap;
+                    std::fprintf(stderr, "ling layer-split: by capacity (%.2f GiB a layer, %.1f GiB reserve)\n",
+                                 lb / (double) (1ULL << 30), reserve / (double) (1ULL << 30));
+                }
             }
         }
         int m0 = 0;
@@ -2086,6 +2154,13 @@ void Model::dump_seam_i32(Gpu& gp, const std::string& name, const int* dev, size
 
 // ------------------------------ multi-GPU transfer ------------------------------
 
+// (ling-amd) LING_XFER_ZC=1: a decode row handed over by two copy kernels through the pinned host buffer (the source
+// GPU writes it, the next GPU reads it over the bus) instead of two DMA copies - the copy engines' submission cost
+// on this link (~0.9 ms a token measured) is what the row pays, not its 4 bytes x n_embd
+__global__ void __launch_bounds__(256) xfer_copy_f4_kernel(const float4* __restrict__ src, float4* __restrict__ dst, int n4) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += gridDim.x * 256) dst[i] = src[i];
+}
+
 void Model::transfer_bytes(int g_from, int g_to, const void* p_src, void* p_dst, size_t bytes) {
     if (bytes == 0) return;
     Gpu& src = gpus_[(size_t) g_from];
@@ -2127,6 +2202,37 @@ void Model::transfer_buf(int g_from, int g_to, const float* p_src, float* p_dst,
 void Model::transfer_x(int g_from, int g_to, int T, bool prefill_buf) {
     Gpu& src = gpus_[(size_t) g_from];
     Gpu& dst = gpus_[(size_t) g_to];
+    static const int xskip = std::getenv("LING_XFER_SKIP") ? std::atoi(std::getenv("LING_XFER_SKIP")) : 0;   // (profiling only: output wrong)
+    if (xskip == 1 && T == 1 && !prefill_buf) return;
+    // (default on; LING_XFER_ZC=0: the DMA copies) rows of a decode step or a draft window (T <= 16)
+    static const bool zc = !(std::getenv("LING_XFER_ZC") && !std::atoi(std::getenv("LING_XFER_ZC")));
+    if (zc && T >= 1 && T <= 16 && !prefill_buf && !p2p_mat_[(size_t) g_from][(size_t) g_to] &&
+        src.h_xfer != nullptr && c_.n_embd % 4 == 0 && (size_t) T <= (size_t) std::max(1, src.pf_cap)) {
+        const int n4 = T * c_.n_embd / 4;
+        const unsigned nb = (unsigned) std::min(64, (n4 + 255) / 256);
+        void* hs = nullptr;
+        void* hd = nullptr;
+        set_dev(src.dev);
+        CK(cudaHostGetDevicePointer(&hs, src.h_xfer, 0));
+        xfer_copy_f4_kernel<<<nb, 256, 0, src.s>>>((const float4*) src.x, (float4*) hs, n4);
+        CK(cudaEventRecord(src.ev_xfer, src.s));
+        set_dev(dst.dev);
+        CK(cudaHostGetDevicePointer(&hd, src.h_xfer, 0));
+        CK(cudaStreamWaitEvent(dst.s, src.ev_xfer, 0));
+        xfer_copy_f4_kernel<<<nb, 256, 0, dst.s>>>((const float4*) hd, (float4*) dst.x, n4);
+        CK(cudaEventRecord(dst.ev_xfer, dst.s));
+        set_dev(src.dev);
+        CK(cudaStreamWaitEvent(src.s, dst.ev_xfer, 0));
+        set_dev(dst.dev);
+        return;
+    }
+    if (xskip == 2 && T == 1 && !prefill_buf) {   // keep the dependency, drop the data
+        set_dev(src.dev);
+        CK(cudaEventRecord(src.ev_xfer, src.s));
+        set_dev(dst.dev);
+        CK(cudaStreamWaitEvent(dst.s, src.ev_xfer, 0));
+        return;
+    }
     transfer_buf(g_from, g_to, prefill_buf ? src.pf_x : src.x, prefill_buf ? dst.pf_x : dst.x,
                  (size_t) T * (size_t) c_.n_embd);
 }
@@ -2187,6 +2293,13 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
         throw std::runtime_error("mla: k_b type not supported");
 
     k::kv_store_split(gp.kvall, 1, KL, R, l.kv_a_norm, c.eps, gp.d_step + 1, 0, c.rope_base, l.lat, o_.kv_q8, l.k_pe, s, gp.d_step + 3);
+    // (ling-amd, timing only) LING_MLA_TIME=1: the attention call alone, synced, averaged (graph must be off: LING_DPROF=2)
+    static const bool mla_time = std::getenv("LING_MLA_TIME") && std::atoi(std::getenv("LING_MLA_TIME"));
+    static double mt_sum[8] = {}; static long mt_n[8] = {};
+    int mt_dev = 0;
+    if (mla_time) { cudaGetDevice(&mt_dev); mt_dev &= 7; }
+    double mt0 = 0;
+    if (mla_time) { cudaStreamSynchronize(s); mt0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
     if (!k::mla_dec_wmma(gp.q_abs, gp.qm, c.qk_head, c.qk_nope, l.lat, o_.kv_q8 ? 1 : 0, l.k_pe, o_.ctx,
                          gp.d_step + 2, 1, H, KL, R, 1.0f / sqrtf((float) c.qk_head), gp.mla_part, gp.ctxo, s)) {
@@ -2195,6 +2308,13 @@ void Model::mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x) {
             throw std::runtime_error("mla: mla_dec refused shape");
     }
 
+    if (mla_time) {
+        cudaStreamSynchronize(s);
+        mt_sum[mt_dev] += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - mt0;
+        if (++mt_n[mt_dev] % 32 == 0)
+            std::fprintf(stderr, "mla time dev %d: %.3f ms a call over %ld calls\n", mt_dev,
+                         mt_sum[mt_dev] * 1e3 / mt_n[mt_dev], mt_n[mt_dev]);
+    }
     hy::q8_heads(gp.ctxo, (size_t) H * KL, (size_t) KL, 1, H, KL, gp.q8c, gp.d8c, s);
     iq::MvJob vb{l.wvb.p, l.wvb.ld, l.wvb.type, KL, c.v_head, 1, gp.q8c, gp.d8c, gp.o128, (size_t) c.v_head, nullptr,
                  1.0f};
@@ -2290,7 +2410,9 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
     }
 
     dk_mark(s, -1);
-    if (l.router_type == 0)
+    if (l.router_w16)
+        hy::gemv_bf16w(l.router_w16, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog, (size_t) c.n_expert, 1.0f, s);
+    else if (l.router_type == 0)
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
                       (size_t) c.n_expert, 1.0f, s);
     else
@@ -2726,6 +2848,19 @@ void Model::kda_prefill(Gpu& gp, Layer& l, int T, float* x_io) {
 
 // (ling-amd) LING_KDA_SPLIT=8: the prompt recurrence with 16 value columns a block (8 blocks a head, twice the blocks)
 // instead of 32 (4 a head); another grouping of the column sums
+// (ling-amd) the prompt's chunk: the largest of 2048, 4096, 8192 ... up to the allocated chunk that still leaves the
+// prompt at least two chunks, so the GPUs of a split work on them in a pipeline (the experts are read once a chunk: a
+// 16K prompt in 8192-token chunks 1,027 tok/s against 916 in 2048-token ones; a 4K prompt keeps 2048). LING_PF_ADAPT=0:
+// always the allocated chunk (--prefill-chunk).
+int Model::pf_chunk_for(int n) const {
+    const int cap = gpus_.empty() ? o_.prefill_chunk : gpus_[0].pf_cap;
+    static const bool adapt = !(std::getenv("LING_PF_ADAPT") && !std::atoi(std::getenv("LING_PF_ADAPT")));
+    if (!adapt || cap <= 2048) return cap;
+    int p = 2048;
+    while (p * 2 <= cap && (long long) n >= 2LL * (p * 2)) p *= 2;
+    return p;
+}
+
 int Model::kda_split() const {
     static const int v = std::getenv("LING_KDA_SPLIT") ? std::atoi(std::getenv("LING_KDA_SPLIT")) : 4;
     return v == 8 ? 8 : 4;
@@ -2745,7 +2880,10 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const int S_total = pos0 + T;
     // Unabsorbed tiled cuBLAS dense MLA wins massively whenever T >= 64 or total context <= 2048;
     // for tiny agent re-reads (T < 64) at deep context (> 2048), absorbed avoids expanding full KV.
-    const bool use_tiled = (T >= 64 || S_total <= 2048);
+    // (ling-amd) LING_MLA_ABSORB=1: the absorbed path for every prompt (on RDNA its attention is the WMMA kernel
+    // mla_prompt_rdna, not the F32 one the comment above was measured against)
+    static const bool absorb_all = std::getenv("LING_MLA_ABSORB") && std::atoi(std::getenv("LING_MLA_ABSORB"));
+    const bool use_tiled = !absorb_all && (T >= 64 || S_total <= 2048);
 
     if (!use_tiled) {
         uint8_t* curp = (uint8_t*) gp.pf_tmp;
@@ -2799,9 +2937,24 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
         mp.qk_rope = R;
         mp.scale = 1.0f / sqrtf((float) c.qk_head);
         mp.ctx = pf_ctx;
-        if (!glmd::mla_prompt_wmma(mp, s)) {
-            if (!glmd::mla_prompt_f32(mp, s)) throw std::runtime_error("mla prefill: attention failed");
+        // (ling-amd) on HIP mla_prompt_wmma is CUDA-only (it refuses), so the F32 kernel ran; the RDNA WMMA kernel GLM's
+        // prompt path uses (FP16 cells, F32 accumulation and softmax) with LING_MLA_RDNA=1 (it reaches only short prompts at depth)
+        static const bool mla_rdna = std::getenv("LING_MLA_RDNA") && std::atoi(std::getenv("LING_MLA_RDNA"));   // (opt-in: not gated)
+        static const bool mprof2 = std::getenv("LING_PROF") && std::atoi(std::getenv("LING_PROF")) >= 2;
+        double ta0 = 0;
+        if (mprof2) { CK(cudaStreamSynchronize(s)); ta0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        int which = 0;
+        if (glmd::mla_prompt_wmma(mp, s)) which = 1;
+        else if (mla_rdna && glmd::mla_prompt_rdna(mp, s)) which = 2;
+        else if (glmd::mla_prompt_f32(mp, s)) which = 3;
+        else throw std::runtime_error("mla prefill: attention failed");
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::fprintf(stderr, "ling mla prefill attention: %s (rdna_ok %d)\n",
+                         which == 1 ? "wmma" : which == 2 ? "rdna" : "f32", (int) glmd::mla_prompt_rdna_ok());
         }
+        if (mprof2) { CK(cudaStreamSynchronize(s)); mla_attn_prof_ += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - ta0; }
 
         hy::to_f16(pf_ctx, (size_t) H * KL, T, H * KL, pf_ctx16, (size_t) H * KL, s);
         if (!iq::f16_rows(l.wvb.type, l.wvb.p, KL, VH * H, gp.pf_w16, KL, s))
@@ -2870,34 +3023,57 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
     const float one = 1.0f, zero = 0.0f;
     const float scale = 1.0f / sqrtf((float) c.qk_head);
 
+    // Kept tiles (ling_kv_reuse.hpp): a full tile expanded once in this prompt is read from the store by the later
+    // chunks; it is written by the same GEMM as the scratch tile, so the same bits
+    const bool kvr = l.kvr_slot >= 0 && gp.kvr_buf != nullptr && BK_tile == kv_reuse::kTile;
+    const size_t kvr_tb = kv_reuse::tile_bytes(H, QN, VH);
     for (int k0 = 0; k0 < S_total; k0 += BK_tile) {
         const int BK = std::min(BK_tile, S_total - k0);
-        const uint16_t* lat16_cur = nullptr;
-        if (o_.kv_q8) {
-            k::lat_q8_to_f16(l.lat, k0, BK, KL, lat16_buf, s);
-            lat16_cur = lat16_buf;
-        } else {
-            lat16_cur = (const uint16_t*) l.lat + (size_t) k0 * KL;
+        const int tile = k0 / BK_tile;
+        const bool kept = kvr && BK == kv_reuse::kTile && tile < gp.kvr_tiles && tile <= l.kvr_filled;
+        uint16_t* K_nope_cur = K_nope16;
+        uint16_t* V_cur = V16;
+        if (kept) {
+            uint8_t* base = gp.kvr_buf + ((size_t) l.kvr_slot * (size_t) gp.kvr_tiles + (size_t) tile) * kvr_tb;
+            K_nope_cur = (uint16_t*) base;
+            V_cur = (uint16_t*) (base + (size_t) H * kv_reuse::kTile * QN * 2);
+        }
+        if (!kept || tile == l.kvr_filled) {
+            const uint16_t* lat16_cur = nullptr;
+            if (o_.kv_q8) {
+                k::lat_q8_to_f16(l.lat, k0, BK, KL, lat16_buf, s);
+                lat16_cur = lat16_buf;
+            } else {
+                lat16_cur = (const uint16_t*) l.lat + (size_t) k0 * KL;
+            }
+
+            // Expand K_nope[H, BK, QN] = wkb[H, KL, QN]^T_col * lat[BK, KL]
+            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, QN, BK, KL, &one, wkb16, CUDA_R_16F,
+                                              QN, (long long) KL * QN, lat16_cur, CUDA_R_16F, KL, 0LL, &zero,
+                                              K_nope_cur, CUDA_R_16F, QN, (long long) BK * QN, H, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT));
+            // Expand V[H, BK, VH] = wvb[H, VH, KL] * lat[BK, KL]
+            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, VH, BK, KL, &one, wvb16, CUDA_R_16F,
+                                              KL, (long long) VH * KL, lat16_cur, CUDA_R_16F, KL, 0LL, &zero, V_cur,
+                                              CUDA_R_16F, VH, (long long) BK * VH, H, CUBLAS_COMPUTE_32F,
+                                              CUBLAS_GEMM_DEFAULT));
+            if (kept) l.kvr_filled = tile + 1;
         }
 
-        // Expand K_nope[H, BK, QN] = wkb[H, KL, QN]^T_col * lat[BK, KL]
-        CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, QN, BK, KL, &one, wkb16, CUDA_R_16F, QN,
-                                          (long long) KL * QN, lat16_cur, CUDA_R_16F, KL, 0LL, &zero, K_nope16,
-                                          CUDA_R_16F, QN, (long long) BK * QN, H, CUBLAS_COMPUTE_32F,
-                                          CUBLAS_GEMM_DEFAULT));
-        // Expand V[H, BK, VH] = wvb[H, VH, KL] * lat[BK, KL]
-        CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, VH, BK, KL, &one, wvb16, CUDA_R_16F, KL,
-                                          (long long) VH * KL, lat16_cur, CUDA_R_16F, KL, 0LL, &zero, V16, CUDA_R_16F,
-                                          VH, (long long) BK * VH, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-
         const uint16_t* kpe_cur = l.k_pe + (size_t) k0 * R;
+#if defined(MAYA_USE_HIP)
+        // (ling-amd) the query-tile loop below as one matrix-core kernel (ling_rdna_mla.cu); LING_MLA_FLASH=0: this loop
+        if (ling_rdna::mla_flash_tile(K_nope_cur, l.k_pe, V_cur, q_nope16, q_pe16, H, T, pos0, k0, BK, QN, R, VH, scale, m_buf,
+                                      l_buf, O_acc, s))
+            continue;
+#endif
 
         for (int q0 = 0; q0 < T; q0 += BQ_tile) {
             const int BQ = std::min(BQ_tile, T - q0);
             if (pos0 + q0 + BQ - 1 < k0) continue;   // strictly upper-triangular causal skip
 
             // S[H, BQ, BK] = scale * (K_nope @ Q_nope^T + K_pe @ Q_pe^T)
-            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, BK, BQ, QN, &scale, K_nope16,
+            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, BK, BQ, QN, &scale, K_nope_cur,
                                               CUDA_R_16F, QN, (long long) BK * QN, q_nope16 + (size_t) q0 * QN,
                                               CUDA_R_16F, QN, (long long) T * QN, &zero, S_buf, CUDA_R_32F, BK,
                                               (long long) BQ * BK, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -2909,7 +3085,7 @@ void Model::mla_prefill(Gpu& gp, Layer& l, int T, int pos0, float* x_io, const i
             k::mla_online_softmax(S_buf, H, T, q0, BQ, k0, BK, pos0, m_buf, l_buf, O_acc, VH, P16_buf, s);
 
             // O_acc[H, q0..q0+BQ, VH] += V[H, BK, VH] * P16[H, BQ, BK]
-            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, VH, BQ, BK, &one, V16, CUDA_R_16F, VH,
+            CKBLAS(cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, VH, BQ, BK, &one, V_cur, CUDA_R_16F, VH,
                                               (long long) BK * VH, P16_buf, CUDA_R_16F, BK, (long long) BQ * BK, &one,
                                               O_acc + (size_t) q0 * VH, CUDA_R_32F, VH, (long long) T * VH, H,
                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -2974,7 +3150,10 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
         float* w_t = mb.w + (size_t) t0 * NU;
         float* pf_rlog = gp.pf_tmp;
         hy::rmsnorm(x_t, (size_t) E, T, E, l.ffn_norm, c.eps, cur_t, (size_t) E, s);
-        if (l.router_type == 0) {
+        static const bool r16_pf = std::getenv("LING_ROUTER_BF16") && std::atoi(std::getenv("LING_ROUTER_BF16")) == 2;
+        if (l.router_w16 && r16_pf) {   // (LING_ROUTER_BF16=2: the prompt too - the gate's view of the decode's router)
+            hy::gemv_bf16w(l.router_w16, (size_t) E, E, NE, cur_t, (size_t) E, T, pf_rlog, (size_t) NE, 1.0f, s);
+        } else if (l.router_type == 0) {
             const float alpha = 1.0f, beta = 0.0f;
             CKBLAS(cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, NE, T, E, &alpha, (const float*) l.router_w, E, cur_t,
                                E, &beta, pf_rlog, NE));
@@ -3546,6 +3725,73 @@ void Model::warm_vram_cache() {
     last_warm_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Model::kv_reuse_release() {
+    for (auto& l : layers_) {
+        l.kvr_slot = -1;
+        l.kvr_filled = 0;
+    }
+    for (auto& gp : gpus_) {
+        if (gp.kvr_buf == nullptr) continue;
+        set_dev(gp.dev);
+        if (cudaFree(gp.kvr_buf) != cudaSuccess) cudaGetLastError();
+        gp.kvr_buf = nullptr;
+        gp.kvr_bytes = 0;
+        gp.kvr_tiles = 0;
+    }
+}
+
+void Model::kv_reuse_begin(int pos0, int n) {
+    kv_reuse_release();
+    static const bool off = [] {
+        const char* e = std::getenv("LING_KV_REUSE");
+        return e != nullptr && e[0] == '0';
+    }();
+    if (off) return;
+    const Config& c = c_;
+    const int E = c.n_embd;
+    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
+        Gpu& gp = gpus_[(size_t) gi];
+        int n_mla = 0;
+        for (int il = gp.l0; il < gp.l1; ++il)
+            if (!layers_[(size_t) il].kda) ++n_mla;
+        if (n_mla == 0) continue;
+        set_dev(gp.dev);
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, gp.dev) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        if (prop.integrated) continue;   // an APU's "VRAM" is the RAM the experts and the page cache use
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        // What this prompt still allocates itself: the M-RoPE table, and the drafter's prompt buffers on the last GPU
+        size_t keep = reserve_b + (size_t) 3 * (size_t) n * sizeof(int);
+        if (mtp_loaded_ && gi == (int) gpus_.size() - 1)
+            keep += (size_t) gp.pf_cap * (size_t) E * (2 * 4 + 2 * 2 + 4 + 4);
+        const kv_reuse::Plan pl = kv_reuse::plan(n_mla, c.n_head, c.qk_nope, c.v_head, pos0, n, pf_chunk_for(n), fb, keep, tb);
+        if (pl.tiles_per_layer <= 0) continue;
+        void* buf = nullptr;
+        if (cudaMalloc(&buf, pl.bytes) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        gp.kvr_buf = (uint8_t*) buf;
+        gp.kvr_bytes = pl.bytes;
+        gp.kvr_tiles = pl.tiles_per_layer;
+        std::fprintf(stderr, "ling prompt: GPU%d keeps %d expanded K/V tiles a layer for %d MLA layers (%.2f GiB)\n",
+                     gp.dev, pl.tiles_per_layer, n_mla, (double) pl.bytes / (double) (1ULL << 30));
+        int slot = 0;
+        for (int il = gp.l0; il < gp.l1; ++il) {
+            Layer& l = layers_[(size_t) il];
+            if (!l.kda) l.kvr_slot = slot++;
+        }
+    }
+}
+
 const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<float>* all_logits_host,
                             const std::function<bool(int, int)>& on_progress,
                             const std::atomic<bool>* stop_flag) {
@@ -3592,7 +3838,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
 
     const Config& c = c_;
     const int E = c.n_embd, NU = c.n_used, NE = c.n_expert, ngpu = (int) gpus_.size();
-    const int P = gpus_[0].pf_cap;
+    const int P = pf_chunk_for(n);   // (ling-amd: by the prompt's length, within the allocated chunk)
     const auto t_pf_start = std::chrono::steady_clock::now();
     std::vector<double> free_before_gib((size_t) ngpu, 0.0);
     for (int gi = 0; gi < ngpu; ++gi) {
@@ -3600,6 +3846,13 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) free_before_gib[(size_t) gi] = (double) fb / (double) (1ULL << 30);
     }
+    // Expanded K/V tiles of earlier chunks kept for the later ones, in VRAM the plan left free; freed when the prompt
+    // ends (every return and exception), so decode and the expert pool never see it
+    kv_reuse_begin(pos0, n);
+    struct KvReuseEnd {
+        Model* m;
+        ~KvReuseEnd() { m->kv_reuse_release(); }
+    } kv_reuse_end{this};
     if (mtp_loaded_) {
         mtp_pf_h_host_.assign((size_t) n * (size_t) E, 0.0f);
         mtp_pf_pos0_ = pos0;
@@ -4288,7 +4541,9 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         }
     }
 
-    if (l.router_type == 0)
+    if (l.router_w16)
+        hy::gemv_bf16w(l.router_w16, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
+    else if (l.router_type == 0)
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     else
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
