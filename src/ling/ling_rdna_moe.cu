@@ -49,6 +49,9 @@ __device__ __forceinline__ uint32_t signs8(uint32_t s7) { return s7 | ((uint32_t
 __device__ __forceinline__ uint32_t f2_to_u32(float a, float b) {
     return (uint32_t) __half_as_ushort(__float2half_rn(a)) | ((uint32_t) __half_as_ushort(__float2half_rn(b)) << 16);
 }
+__device__ __forceinline__ float f2_sign(float v, uint32_t bit) {
+    return __int_as_float(__float_as_int(v) ^ ((bit & 1u) << 31));
+}
 #define LG(name, i) __ldg(ling_grid::dev::name + (i))
 
 // the 32 values of sub-block b32 of a row of type TY
@@ -67,8 +70,8 @@ __device__ __forceinline__ void vals32(const uint8_t* row, int b32, float (&y)[3
             const uint32_t g1 = LG(iq3xxs_grid, q[2 * l]), g2 = LG(iq3xxs_grid, q[2 * l + 1]);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                y[8 * l + j] = db * (float) ((g1 >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
-                y[8 * l + 4 + j] = db * (float) ((g2 >> (8 * j)) & 0xFFu) * ((sg >> (4 + j)) & 1u ? -1.0f : 1.0f);
+                y[8 * l + j] = f2_sign(db * (float) ((g1 >> (8 * j)) & 0xFFu), sg >> j);
+                y[8 * l + 4 + j] = f2_sign(db * (float) ((g2 >> (8 * j)) & 0xFFu), sg >> (4 + j));
             }
         }
     } else if constexpr (TY == kIQ3_S) {   // d, qs [64], qh [8], signs [32], scales [4]
@@ -82,8 +85,8 @@ __device__ __forceinline__ void vals32(const uint8_t* row, int b32, float (&y)[3
             const uint32_t sg = b[74 + 4 * ib + l];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                y[8 * l + j] = dl * (float) ((g1 >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
-                y[8 * l + 4 + j] = dl * (float) ((g2 >> (8 * j)) & 0xFFu) * ((sg >> (4 + j)) & 1u ? -1.0f : 1.0f);
+                y[8 * l + j] = f2_sign(dl * (float) ((g1 >> (8 * j)) & 0xFFu), sg >> j);
+                y[8 * l + 4 + j] = f2_sign(dl * (float) ((g2 >> (8 * j)) & 0xFFu), sg >> (4 + j));
             }
         }
     } else if constexpr (TY == kIQ2_XXS) {
@@ -95,7 +98,7 @@ __device__ __forceinline__ void vals32(const uint8_t* row, int b32, float (&y)[3
             const uint32_t sg = signs8((aux >> (7 * l)) & 127u);
             const uint64_t g = LG(iq2xxs_grid, q[l]);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) y[8 * l + j] = db * (float) ((g >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
+            for (int j = 0; j < 8; ++j) y[8 * l + j] = f2_sign(db * (float) ((g >> (8 * j)) & 0xFFu), sg >> j);
         }
     } else if constexpr (TY == kIQ2_XS || TY == kIQ2_S) {
         constexpr bool xs = TY == kIQ2_XS;
@@ -116,7 +119,7 @@ __device__ __forceinline__ void vals32(const uint8_t* row, int b32, float (&y)[3
             }
             const float db = l < 2 ? db0 : db1;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) y[8 * l + j] = db * (float) ((g >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
+            for (int j = 0; j < 8; ++j) y[8 * l + j] = f2_sign(db * (float) ((g >> (8 * j)) & 0xFFu), sg >> j);
         }
     } else {   // IQ1_S: d, qs [32], qh [8] (16 bits a sub-block)
         const uint32_t q = ld4u(b + 2 + 4 * ib), h = ld2u(b + 34 + 2 * ib);

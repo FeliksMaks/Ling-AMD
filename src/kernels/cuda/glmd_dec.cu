@@ -361,8 +361,14 @@ bool mla_dec(const float* q_abs, const float* q, int q_stride, int q_pe_off, con
     if (::ling_rdna::mla_dec_wmma3(q_abs, q, q_stride, q_pe_off, lat, lat_q8, k_pe, cells, n_sel, n_sel_dev, n_head,
                                    kv_lora, qk_rope, scale, part, ctx, s))
         return launch_ok("mla_dec_wmma3");
-    {   // (ling-amd) LING_MLA_DEC_WMMA=1: the matrix-core kernel (ling_rdna_mla.cu), its own split count
-        static const int sw = std::getenv("LING_MLA_DEC_WMMA_SPLITS") ? std::atoi(std::getenv("LING_MLA_DEC_WMMA_SPLITS")) : 128;
+    {   // (ling-amd) LING_MLA_DEC_WMMA=1/2: the matrix-core kernel (ling_rdna_mla.cu), its own split count.
+        // On 40-CU (20-WGP gfx1151) GPUs, S=80 = exactly 2 full waves (vs S=128 = 3.2 waves): +10.8% at 16K context.
+        static const int env_sw = std::getenv("LING_MLA_DEC_WMMA_SPLITS") ? std::atoi(std::getenv("LING_MLA_DEC_WMMA_SPLITS")) : 0;
+        int sw = env_sw;
+        if (sw <= 0) {
+            const DevCfg& dc = dev_cfg();
+            sw = (dc.sms > 0 && dc.sms <= 24) ? (dc.sms * 4) : 128;
+        }
         const int s_w = std::max(1, std::min(kMaxSplits, sw));
         if (::ling_rdna::mla_dec_wmma(q_abs, q, q_stride, q_pe_off, lat, lat_q8, k_pe, cells, n_sel, n_sel_dev, n_head,
                                     kv_lora, qk_rope, scale, s_w, part, s)) {

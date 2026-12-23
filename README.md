@@ -30,6 +30,13 @@ were checked with the same gate.
   token (~68 MB a layer, against ~21 MB for the 8 routed experts). They are requantised to Q6_K as the model loads.
   `LING_DENSE_REQ=none` keeps Q8_0 (the 1.1.0 tokens); `q5_k` (+18%) and `iq4_nl` (+24%) trade a little more quality.
 
+Post-1.2.0 RDNA 3 / 3.5 kernel updates (2026-12-22):
+
+- **2 rows/warp `Q6_K` GEMV (`LING_MV_Q6K_RPT=1`, default on for `>=32` WGPs / discrete GPUs)** in `src/ds4/ds4_iq.cu` — reuses quantized `xq/xd` across 2 rows per warp (bit-exact `max_diff=0.000e+00`, standalone cold 165 MB `K=4096 N=12288`: RX 7900 XT `459.7 -> 686.0 GB/s`, `+49.2%`).
+- **Auto `S = sms * 4` (`80` splits on 20-WGP `gfx1151`)** in `src/kernels/cuda/glmd_dec.cu` (`LING_MLA_DEC_WMMA_SPLITS` override) — aligns 2 full waves on 40-CU Strix Halo instead of 3.2 waves (`+10.8%` at 16K context).
+- **Branchless sign-bit flip `f2_sign`** in `src/ling/ling_rdna_moe.cu` (`IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS/S`).
+- **Same-rig A/B (drafting off, `8060S + 7900 XT`, 64 gen):** `512` tok prefill `163.4 -> 214.7 tok/s`, decode `51.24 -> 52.01 tok/s`; `16K` tok decode `46.15 -> 46.86 tok/s`.
+
 1.1.0:
 
 - **Long-context decode +9-12%.** The MLA decode attention runs on the matrix cores. The kernel it replaced was

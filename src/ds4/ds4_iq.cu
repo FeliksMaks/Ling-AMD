@@ -1329,6 +1329,75 @@ static bool q8_wide() {
     static const bool on = !(std::getenv("MAYA_IQ_Q8_WIDE") && std::getenv("MAYA_IQ_Q8_WIDE")[0] == '0');
     return on;
 }
+
+#if defined(MAYA_USE_HIP)
+// Verified bit-exact (max_diff=0.000e+00) 2 rows/warp Q6_K GEMV for discrete RDNA3 (gfx1100):
+// cold 165MB K=4096 N=12288: RX 7900 XT 459.7 -> 686.0 GB/s (+49.2%, 89.2% of 769 GB/s peak).
+// Reuses xq/xd across 2 rows per warp. On gfx1151 (8060S) base is already 92% of DDR5 BW, so
+// default is on only for >=32 WGPs (discrete) unless LING_MV_Q6K_RPT=0|2 overrides.
+static inline bool mv_q6k_rpt2_on() {
+    static const int env = []() {
+        const char* e = std::getenv("LING_MV_Q6K_RPT");
+        return e && e[0] != '\0' ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static int cache[16] = {};
+    const int idx = dev & 15;
+    if (cache[idx] == 0) {
+        cudaDeviceProp pr{};
+        if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess)
+            cache[idx] = (pr.multiProcessorCount >= 32) ? 1 : -1;
+        else
+            cache[idx] = -1;
+    }
+    return cache[idx] > 0;
+}
+
+template <int NC>
+__global__ void __launch_bounds__(kThreads) mv_q6k_rpt2_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 2;
+    const int lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const bool has1 = (row0 + 1 < b.n);
+    const uint8_t* w0 = b.w + (size_t) row0 * b.ld;
+    const uint8_t* w1 = w0 + b.ld;
+    const int nsb = b.k / 32;
+    float acc0[NC], acc1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc0[c] = acc1[c] = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        Sub s0, s1;
+        uint32_t tab[1] = {0u};
+        decode<kQ6_K>(w0, kb, tab, s0);
+        if (has1) decode<kQ6_K>(w1, kb, tab, s1);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                const float xd = b.xd[(size_t) c * nsb + kb];
+                acc0[c] = fmaf(xd, sub_dot<kQ6_K, kMinMV>(s0, xa, xb), acc0[c]);
+                if (has1) acc1[c] = fmaf(xd, sub_dot<kQ6_K, kMinMV>(s1, xa, xb), acc1[c]);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < b.ncol) {
+            const float v0 = warp_sum(acc0[c]);
+            if (lane == 0) b.y[c * b.ycs + row0] = b.alpha * v0 + (b.bias != nullptr ? b.bias[row0] : 0.0f);
+            if (has1) {
+                const float v1 = warp_sum(acc1[c]);
+                if (lane == 0) b.y[c * b.ycs + row0 + 1] = b.alpha * v1 + (b.bias != nullptr ? b.bias[row0 + 1] : 0.0f);
+            }
+        }
+}
+#endif
+
 template <int T, int NC, bool WIDE = false>
 __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     pdl_wait();
@@ -2259,6 +2328,15 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             else pdl_launch(mv_kernel<T, 16, true>, grid, kThreads, 0, s, J);
             return;
         }
+#if defined(MAYA_USE_HIP)
+    if constexpr (T == kQ6_K)
+        if (mv_q6k_rpt2_on() && max_c <= 4) {
+            const dim3 grid2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            if (max_c <= 1) pdl_launch(mv_q6k_rpt2_kernel<1>, grid2, kThreads, 0, s, J);
+            else            pdl_launch(mv_q6k_rpt2_kernel<4>, grid2, kThreads, 0, s, J);
+            return;
+        }
+#endif
     if (max_c <= 1) pdl_launch(mv_kernel<T, 1>, grid, kThreads, 0, s, J);
     else if (max_c <= 4) pdl_launch(mv_kernel<T, 4>, grid, kThreads, 0, s, J);
     else if (max_c <= 5 && mv56()) pdl_launch(mv_kernel<T, 5>, grid, kThreads, 0, s, J);
